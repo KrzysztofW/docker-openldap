@@ -1,0 +1,23 @@
+version: "3.3"
+
+services:
+  openldap:
+    restart: always
+    image: krzysztofw7/docker-openldap:2.6.10
+    ports:
+      - "389:389"
+      - "636:636"
+    environment:
+      - LDAP_TLS_CERT_FILE=/etc/certs/cert.pem
+      - LDAP_TLS_CA_FILE=/etc/certs/fullchain.pem
+      - LDAP_TLS_KEY_FILE=/etc/certs/privkey.pem
+      - LDAP_TLS_DH_PARAMS_FILE=/etc/certs/dhparam.pem
+      - LDAP_LDAPI_ALLOW_WRITE=yes
+      - LDAP_ROOT=example.org
+      - LDAP_ADMIN_PWD=admin
+      - LDAP_BINDUSER=binduser
+      - LDAP_BINDUSER_PWD=binduser
+    volumes:
+      - openldap/slapd.d:/etc/ldap/slapd.d
+      - openldap/data:/var/lib/ldap
+      - openldap/certs:/etc/certs/

@@ -1,98 +1,28 @@
-#! /bin/sh
+#! /bin/bash
 
 set -e
 
-. /usr/share/debconf/confmodule
+export LDAP_ROOT="${LDAP_ROOT:-example.org}"
+export LDAP_ADMIN_PWD="${LDAP_ADMIN_PWD:-admin}"
+export LDAP_LDAPI_ALLOW_WRITE="${LDAP_LDAPI_ALLOW_WRITE:-no}"
+export LDAP_RESTRICT_PWD_ATTR="${LDAP_RESTRICT_PWD_ATTR:-yes}"
+export LDAP_DENY_ANON="${LDAP_DENY_ANON:-yes}"
+export LDAP_PPOLICY="${LDAP_PPOLICY:-yes}"
+export LDAP_SHA512_PWD_HASH="${LDAP_SHA512_PWD_HASH:-yes}"
+export LDAP_TLS_CERT_FILE="${LDAP_TLS_CERT_FILE:-}"
+export LDAP_TLS_KEY_FILE="${LDAP_TLS_KEY_FILE:-}"
+export LDAP_TLS_CA_FILE="${LDAP_TLS_CA_FILE:-}"
+export LDAP_TLS_VERIFY_CLIENTS="${LDAP_TLS_VERIFY_CLIENTS:-never}"
+export LDAP_TLS_DH_PARAMS_FILE="${LDAP_TLS_DH_PARAMS_FILE:-}"
+export LDAP_TLS_REQUIRE="${LDAP_TLS_REQUIRE:-no}"
+export LDAP_PORT="${LDAP_PORT:-389}"
+export LDAP_TLS_PORT="${LDAP_TLS_PORT:-636}"
+export LDAP_USER_GROUP="${LDAP_USER_GROUP:-people}"
+export LDAP_BINDUSER="${LDAP_BINDUSER:-binduser}"
+export LDAP_BINDUSER_PWD="${LDAP_BINDUSER_PWD:-binduser}"
+export TZ="${TZ:-UTC}"
 
-# This will be replaced with debian/slapd.scripts-common which includes
-# various helper functions and $OLD_VERSION and $SLAPD_CONF
-# -*- sh -*-
-# This file can be included with #SCRIPTSCOMMON#
-
-
-# ===== Dumping and reloading using LDIF files =========================  {{{
-#
-# If incompatible changes are done to the database underlying a LDAP 
-# directory we need to dump the contents and reload the data into a newly
-# created database after the new server was installed. The following
-# functions deal with this functionality.
-
-
-# ----- Configuration of this component --------------------------------  {{{
-#
-# Dumping the database can have negative effects on the system we are
-# running on. If there is a lot of data dumping it might fill a partition
-# for example. Therefore we must give the user exact control over what we
-# are doing.
-
-database_dumping_enabled() {						# {{{
-# Check if the user has enabled database dumping for the current situation.
-# Return success if yes.
-# Usage: if database_dumping_enabled; then ... fi
-
-	# If the package is being removed, dump unconditionally as we
-	# don't know whether the next version will require reload.
-	[ "$MODE" = remove ] && return 0
-
-	db_get slapd/dump_database
-	case "$RET" in
-	always)
-		;;
-	"when needed")
-		database_format_changed || return 1
-		;;
-	never)
-		return 1
-		;;
-	*)
-		echo >&2 "Unknown value for slapd/dump_database: $RET"
-		echo >&2 "Please report!"
-		exit 1
-		;;
-	esac
-}
-
-# }}}
-database_format_changed() {						# {{{
-# Check if the database format has changed since the old installed version
-# Return success if yes.
-# Usage: if database_format_changed; then
-
-	if dpkg --compare-versions "$OLD_VERSION" lt-nl 2.5; then
-		return 0
-	else
-		return 1
-	fi
-}
-
-# }}}
-database_dumping_destdir() {						# {{{
-# Figure out the directory we are dumping the database to and create it
-# if it does not exist.
-# Usage: destdir=`database_dumping_destdir`
-
-	local dir
-	db_get slapd/dump_database_destdir
-	dir=`echo "$RET"|sed -e "s/VERSION/$OLD_VERSION/"`
-	mkdir -p -m 700 "$dir"
-	echo $dir
-}
-
-# }}}
-create_new_user() { # {{{
-	if [ -z "`getent group openldap`" ]; then
-		addgroup --quiet --system openldap
-	fi
-	if [ -z "`getent passwd openldap`" ]; then
-		echo -n "  Creating new user openldap... " >&2
-		adduser --quiet --system --home /var/lib/ldap --shell /bin/false \
-			--ingroup openldap --disabled-password --disabled-login \
-			--gecos "OpenLDAP Server Account" openldap
-		echo "done." >&2
-	fi
-}
-# }}}
-create_ldap_directories() {	# {{{
+create_ldap_directories() {
 	if [ ! -d /var/lib/ldap ]; then
 		mkdir -m 0700 /var/lib/ldap
 	fi
@@ -102,8 +32,8 @@ create_ldap_directories() {	# {{{
 	update_permissions /var/lib/ldap
 	update_permissions /var/run/slapd
 }
-# }}}
-update_permissions() {	# {{{
+
+update_permissions() {
 	local dir
 	dir="$1"
 	if [ -d "$dir" ]; then
@@ -111,324 +41,30 @@ update_permissions() {	# {{{
 		[ -z "$SLAPD_GROUP" ] || chgrp -R -H "$SLAPD_GROUP" "$dir"
 	fi
 }
-# }}}
-update_databases_permissions() {	# {{{
-	get_suffix | while read -r suffix; do
-		dbdir=`get_directory "$suffix"`
-		update_permissions "$dbdir"
-	done
-}
-# }}}
-# }}}
-# ----- Dumping and loading the data ------------------------------------ {{{
 
-dump_config() {								# {{{
-# Dump the cn=config database to the backup directory.
-# This is not the same as backup_config_once, which copies the slapd.d 
-# directory verbatim.
-	local dir
 
-	[ -d "$SLAPD_CONF" ] || return 0
-
-	dir="$(database_dumping_destdir)"
-	echo "Saving current slapd configuration to $dir..." >&2
-	slapcat -F "$SLAPD_CONF" -n0 -l "$dir/cn=config.ldif"
-}
-# }}}
-dump_databases() {							# {{{
-# If the user wants us to dump the databases they are dumped to the 
-# configured directory.
-
-	local db suffix file dir failed slapcat_opts
-
-	database_dumping_enabled || return 0
-
-	dir=`database_dumping_destdir`
-	echo >&2 "  Dumping to $dir: "
-	(get_suffix | while read -r suffix; do
-		dbdir=`get_directory "$suffix"`
-		if [ -n "$dbdir" ]; then
-			file="$dir/$suffix.ldif"
-			printf '  - directory %s... ' "$suffix" >&2
-			# Need to support slapd.d migration from preinst
-			if [ -f "${SLAPD_CONF}" ]; then
-				slapcat_opts="-g -f ${SLAPD_CONF}"
-			else
-				slapcat_opts="-g -F ${SLAPD_CONF}"
-			fi
-			slapcat ${slapcat_opts} -b "$suffix" > "$file" || failed=1
-			if [ "$failed" ]; then
-				rm -f "$file"
-				echo "failed." >&2
-				db_subst slapd/upgrade_slapcat_failure location "$dir" <&5
-				db_input critical slapd/upgrade_slapcat_failure <&5 || true
-				db_go <&5 || true
-				exit 1
-			fi
-			echo "done." >&2
-		fi
-	done) 5<&0 </dev/null
-}
-
-# }}}
-load_databases() {							# {{{
-	local dir file db dbdir backupdir slapadd_opts
-
-	dir=`database_dumping_destdir`
-	echo >&2 "  Loading from $dir: "
-	# restore by increasing suffix length due to possibly glued databases
-	get_suffix | awk '{ print length, $0 }' | sort -n | cut -d ' ' -f 2- \
-	| while read -r suffix; do
-		dbdir=`get_directory "$suffix"`
-		if [ -z "$dbdir" ]; then
-			continue
-		fi
-		if ! is_empty_dir "$dbdir"; then
-			echo >&2 \
-			  "  Directory $dbdir for $suffix not empty, aborting."
-			exit 1
-		fi
-
-		file="$dir/$suffix.ldif"
-		printf '  - directory %s... ' "$suffix" >&2
-
-		# If there is an old DB_CONFIG file, restore it before
-		# running slapadd
-		backupdir="$(compute_backup_path -n "$suffix")"
-		if [ -e "$backupdir"/DB_CONFIG ]; then
-			cp -a "$backupdir"/DB_CONFIG "$dbdir"/
-		fi
-
-		if [ -f "${SLAPD_CONF}" ]; then
-			slapadd_opts="-g -f ${SLAPD_CONF}"
-		else
-			slapadd_opts="-g -F ${SLAPD_CONF}"
-		fi
-		capture_diagnostics slapadd ${slapadd_opts} \
-			-q -b "$suffix" -l "$file" || failed=1
-		if [ "$failed" ]; then
-			rm -f "$dbdir"/*
-			echo "failed." >&2
-			echo >&2
-			cat <<-EOF
-	Loading the database from the LDIF dump failed with the following
-	error while running slapadd:
-EOF
-			release_diagnostics "    "
-			return 1
-		fi
-		echo "done." >&2
-
-		if [ -n "$SLAPD_USER" ] || [ -n "$SLAPD_GROUP" ]; then
-			echo -n "  - chowning database directory ($SLAPD_USER:$SLAPD_GROUP)... "
-			update_permissions "$dbdir"
-			echo "done";
-		fi
-	done
-}
-
-# }}}
-move_incompatible_databases_away() {					# {{{
-	echo >&2 "  Moving old database directories to /var/backups:"
-	(get_suffix | while read -r suffix; do
-		dbdir=`get_directory "$suffix"`
-		move_old_database_away "$dbdir" "$suffix" <&5
-	done) 5<&0 </dev/null
-}
-# }}}
-# }}}
-# }}}
-
-# ===== Parsing the slapd configuration file ============================ {{{
-#
-# For some operations we have to know the slapd configuration. These 
-# functions are for parsing the slapd configuration file.
-
-# The following two functions need to support slapd.conf installations 
-# as long as upgrading from slapd.conf environment is supported.
-# They're used to dump database in preinst which may have a slapd.conf file.
-get_suffix() {								# {{{
-	if [ -f "${SLAPD_CONF}" ]; then
-		for f in `get_all_slapd_conf_files`; do
-			sed -n -e '/^suffix[[:space:]]/ { s/^suffix[[:space:]]\+"*\([^"]\+\)"*/\1/; s/\\\\/\\/g; p }' $f
-		done
-	else
-		grep -h ^olcSuffix ${SLAPD_CONF}/cn\=config/olcDatabase*.ldif | cut -d: -f 2
-	fi | sort -u
-}
-# }}}
-get_directory() {							# {{{
-# Returns the db directory for a given suffix
-	if [ -d "${SLAPD_CONF}" ] && get_suffix | grep -Fq "$1" ; then
-		sed -n 's/^olcDbDirectory: *//p' `grep -Flx "olcSuffix: $1" ${SLAPD_CONF}/cn\=config/olcDatabase*.ldif`
-	elif [ -f "${SLAPD_CONF}" ]; then
-		# Extract the directory for the given suffix ($1)
-		# Quote backslashes once for slapd.conf parser, again for awk
-		quoted="$(printf '%s' "$1" | sed 's/\\/\\\\\\\\/g')"
-		for f in `get_all_slapd_conf_files`; do
-		awk  ' BEGIN { DB=0; SUF=""; DIR="" } ;
-		       /^database/ { DB=1; SUF=""; DIR="" } ; 
-		       DB==1 && /^suffix[ \t]+"?'"$quoted"'"?$/ { SUF=$2 ; } ; 
-		       DB==1 && /^directory/ { DIR=$2 ;} ; 
-		       DB==1 && SUF!="" && DIR!="" { sub(/^"/,"",DIR) ; sub(/"$/,"",DIR) ; print DIR; SUF=""; DIR="" }' "${f}" | \
-		sed -e's/\([^\\]\|^\)"/\1/g; s/\\"/"/g; s/\\\\/\\/g'
-
-		done
-	else
-		return 1
-	fi
-}
-# }}}
-get_all_slapd_conf_files() {						# {{{
-# Returns the list of all the config files: slapd.conf and included files.
-	echo ${SLAPD_CONF}
-	awk '
-BEGIN { I=0 } 
-/^include/ {
-	sub(/include/," ");
-	I=1;
-} 
-I==1 && /^[ \t]+/ { 
-	split($0,F) ;
-	for (f in F) 
-		if (!match(F[f],/schema/)) { 
-			print F[f]
-		} ;
-	next;
-}
-I==1 { I=0 }
-' ${SLAPD_CONF}
-}
-# }}}
-# }}}
-
-compute_backup_path() {							# {{{
-# Compute the path to backup a database directory
-# This is used when backing up actual database files, either just before 
-# reloading a dump, or before generating a new configuration.
-# The directory used for dumping and reloading LDIF across upgrades, as 
-# well as for backing up the configuration before upgrading, is computed 
-# by database_dumping_destdir().
-# Usage: compute_backup_path [-n] <basedn>
-
-# XXX: should ask the user via debconf
-# or maybe just use database_dumping_destdir
-
-	local basedn ok_exists
-	if [ "$1" = "-n" ]; then
-		ok_exists=yes
-		shift
-	fi
-	basedn="$1"
-
-	local id target
-	if [ "$MODE" = reconfigure ] || [ "$DEBCONF_RECONFIGURE" ]; then
-		# reconfigure: use OLD_VERSION plus a timestamp.
-		id="${OLD_VERSION:+$OLD_VERSION-}$(date +%Y%m%d-%H%M%S)"
-	else
-		# install/upgrade: use OLD_VERSION or a timestamp, not both.
-		id="${OLD_VERSION:-$(date +%Y%m%d-%H%M%S)}"
-	fi
-	target="/var/backups/$basedn-$id.ldapdb"
-	if [ -e "$target" ] && [ -z "$ok_exists" ]; then
-		echo >&2
-		echo >&2 "  Backup path $target exists. Giving up..."
-		exit 1
-	fi
-
-	printf '%s' "$target"
-}
-
-# }}}
-move_old_database_away() {						# {{{
-# Move the old database away if it is still there
-#
-# In fact this function makes sure that the database directory is empty
-# with the exception of any DB_CONFIG file
-# and can be populated with a new database. If something is in the way
-# it is moved to a backup directory if the user accepted the debconf
-# option slapd/move_old_database. Otherwise we output a warning and let
-# the user fix it himself.
-# Usage: move_old_database_away <dbdir> [<basedn>]
-
-	local databasedir backupdir
-	databasedir="$1"
-	suffix="${2:-unknown}"
-	
-	if [ ! -e "$databasedir" ] || is_empty_dir "$databasedir"; then
-		return 0
-	fi
-
-	# Note that we can't just move the database dir as it might be
-	# a mount point. Instead me move the content which might 
-	# include mount points as well anyway, but it's much less likely.
-	db_get slapd/move_old_database
-	if [ "$RET" = true ]; then
-		backupdir="$(compute_backup_path "$suffix")"
-		printf '  - directory %s... ' "$suffix" >&2
-		mkdir -p "$backupdir"
-		find -H "$databasedir" -mindepth 1 -maxdepth 1 -type f \
-			-exec mv {} "$backupdir" \;
-		echo done. >&2
-	else
-		cat >&2 <<EOF
-  There are leftover files in $databasedir. This will probably break 
-  creating the initial directory. If that's the case please move away
-  stuff in there and retry the configuration.
-EOF
-	fi
-}
-# }}}
-manual_configuration_wanted() {						# {{{
-# Check if the user wants to configure everything himself (queries debconf)
-# Returns success if yes.
-
-	db_get slapd/no_configuration
-	if [ "$RET" = "true" ]; then
-		return 0
-	else
-		return 1
-	fi
-}
-# }}}
-create_new_configuration() {						# {{{
+create_new_configuration() {
 # Create a new configuration and directory
 
-	local basedn dc
-
-	# For the domain really.argh.org we create the basedn 
+	# For the domain really.argh.org we create the basedn
 	# dc=really,dc=argh,dc=org with the dc entry dc: really
-	db_get slapd/domain
-	basedn="dc=`echo $RET | sed 's/^\.//; s/\.$//; s/\./,dc=/g'`"
-	dc="`echo $RET | sed 's/^\.//; s/\..*$//'`"
 
-	backup_config_once
-	if [ -e "/var/lib/ldap" ] && ! is_empty_dir /var/lib/ldap; then
-		echo >&2 "  Moving old database directory to /var/backups:"
-		move_old_database_away /var/lib/ldap
-	fi
 	create_ldap_directories
-	create_new_slapd_conf "$basedn"
-	create_new_directory "$basedn" "$dc"
+	create_new_slapd_conf "$BASEDN"
+	create_new_directory "$BASEDN" "$DC"
 
 	# Put the right permissions on this directory.
 	update_permissions /var/lib/ldap
-
-	# Now that we created the new directory we don't need the passwords in the
-	# debconf database anymore. So wipe them.
-	wipe_admin_pass
 }
-# }}}
-create_new_slapd_conf() {						# {{{
+
+create_new_slapd_conf() {
 # Create the new slapd.d directory (configuration)
 # Usage: create_new_slapd_conf <basedn>
 
-	local initldif failed basedn adminpass
+	local initldif failed adminpass
 
 	# Fetch configuration
-	basedn="$1"
-	db_get slapd/internal/adminpw
-	adminpass="$RET"
+	adminpass="$LDAP_ENCRYPTED_ADMIN_PASSWORD"
 
 	echo -n "  Creating initial configuration... " >&2
 
@@ -437,9 +73,18 @@ create_new_slapd_conf() {						# {{{
 	mkdir -p ${SLAPD_CONF}
 	initldif=`mktemp -t slapadd.XXXXXX`
 	cat /usr/share/slapd/slapd.init.ldif > ${initldif}
+	cat >> ${initldif} << EOF
+# Enable pw-sha2 module
+#
+dn: cn=module,cn=config
+cn: module
+objectClass: olcModuleList
+olcModulePath: /usr/lib/ldap
+olcModuleLoad: pw-sha2.so
+EOF
 
 	# Change some defaults
-	sed -i -e "s|@SUFFIX@|$basedn|g" ${initldif}
+	sed -i -e "s|@SUFFIX@|$BASEDN|g" ${initldif}
 	sed -i -e "s|@PASSWORD@|$adminpass|g" ${initldif}
 
 	capture_diagnostics slapadd -F "${SLAPD_CONF}" -b "cn=config" \
@@ -457,35 +102,31 @@ EOF
 	rm -f "${initldif}"
 	echo "done." >&2
 }
-# }}}
-create_new_directory() {						# {{{
+
+create_new_directory() {
 # Create a new directory. Takes the basedn and the dc value of that entry.
 # Other information is extracted from debconf.
 # Usage: create_new_directory <basedn> <dc>
 
-	local basedn dc organization adminpass
-	basedn="$1"
-	dc="$2"
-	
-	db_get shared/organization
-	organization="$RET"
-	db_get slapd/internal/adminpw
-	adminpass="$RET"
+	local organization adminpass
+
+	organization="$LDAP_ORG"
+	adminpass="$LDAP_ADMIN_PWD"
 
 	echo -n "  Creating LDAP directory... " >&2
 
 	initldif=`mktemp -t slapadd.XXXXXX`
 	cat <<-EOF > "${initldif}"
-		dn: $basedn
+		dn: $BASEDN
 		objectClass: top
 		objectClass: dcObject
 		objectClass: organization
 		o: $organization
-		dc: $dc
+		dc: $DC
 
 	EOF
 
-	capture_diagnostics slapadd -F "${SLAPD_CONF}" -b "${basedn}" \
+	capture_diagnostics slapadd -F "${SLAPD_CONF}" -b "${BASEDN}" \
 		-l "${initldif}" || failed=1
 	if [ "$failed" ]; then
 		rm -f ${initldif}
@@ -501,162 +142,35 @@ EOF
 	rm -f ${initldif}
 	echo "done." >&2
 }
-# }}}
-backup_config_once() {							# {{{
-# Create a backup of the current configuration files. 
-# Usage: backup_config_once
 
-	local backupdir
-
-	if [ -z "$FLAG_CONFIG_BACKED_UP" ]; then
-		if [ -e "$SLAPD_CONF" ]; then
-			backupdir=`database_dumping_destdir`
-			echo -n "  Backing up $SLAPD_CONF in ${backupdir}... " >&2
-			cp -a "$SLAPD_CONF" "$backupdir"
-			echo done. >&2
-		fi
-		FLAG_CONFIG_BACKED_UP=yes
-	fi
-}
-
-# }}}
-
-
-set_defaults_for_unseen_entries() {					# {{{
-# Set up the defaults for our templates
-	DOMAIN=`hostname -d 2>/dev/null` || true
-	if [ -z "$DOMAIN" ]; then DOMAIN='nodomain'; fi
-
-	db_fget slapd/domain seen
-	if [ "$RET" = false ]; then
-		db_set slapd/domain "$DOMAIN"
-	fi
-
-	db_fget shared/organization seen
-	if [ "$RET" = false ]; then
-		db_set shared/organization "$DOMAIN"
-	fi
-}
-# }}}
-crypt_admin_pass() {							# {{{
-# Store the encrypted admin password into the debconf db
-# Usage: crypt_admin_pass
-
-	local adminpw;
-
-	db_get slapd/password1
-	if [ ! -z "$RET" ]; then
-		db_set slapd/internal/adminpw "$(create_password_hash "$RET")"
-	else
-
-		# Set the password.
-		adminpw="$(generate_admin_pass)"
-		db_set slapd/internal/generated_adminpw "$adminpw"
-		db_set slapd/internal/adminpw "$(create_password_hash "$adminpw")"
-	fi
-}
-
-generate_admin_pass() {
-# Generate a password, if no password given then generate one.
-# Usage: generate_admin_pass
-
-	# 15 bytes of /dev/urandom provide 120 random bits, assuming the entropy pool is full enough.
-	# Coding these 15 bytes in base64 returns a 20 characters long password.
-	head -c 15 /dev/urandom | base64 | tr -d '[:space:]'
-}
-
-wipe_admin_pass() {
-# Remove passwords after creating the initial ldap database.
-# Usage: wipe_admin_pass
-	db_set slapd/password1 ""
-	db_set slapd/password2 ""
-	db_set slapd/internal/adminpw ""
-	db_set slapd/internal/generated_adminpw ""
-}
-
-# }}}
-create_password_hash() {						# {{{
-# Create the password hash for the given password
-# Usage: hash=`create_password_hash "$password"`
-
-	slappasswd -s "$1"
-}
-
-# }}}
-previous_version_older() {						# {{{
-# Check if the previous version is newer than the reference version passed.
-# If we are not upgrading the previous version is assumed to be newer than
-# any reference version.
-# Usage: previous_version_older <package version>
-	
-	if dpkg --compare-versions "$OLD_VERSION" lt-nl "$1"; then
-		return 0
-	else
-		return 1
-	fi
-} 
-
-# }}}
-previous_version_newer() {						# {{{
-# Check if the previous version is newer than the reference version passed.
-# If we are not upgrading the previous version is assumed to be newer than
-# any reference version.
-# Usage: previous_version_newer <package version>
-	
-	if dpkg --compare-versions "$OLD_VERSION" gt-nl "$1"; then
-		return 0
-	else
-		return 1
-	fi
-} # }}}
-
-is_initial_configuration() {						# {{{
-# Check if this is the initial configuration and not an upgrade of an 
-# existing configuration
-# Usage: if is_initial_configuration "$@"; then ... fi from top level
-
-	# Plain installation
-	if [ "$1" = configure ] && [ -z "$2" ]; then
-		return 0
-	fi
-	# Configuration via dpkg-reconfigure
-	if [ "$1" = reconfigure ] || [ "$DEBCONF_RECONFIGURE" ]; then
-		return 0
-	fi
-	# Upgrade but slapd.conf doesn't exist.  If the user is doing this
-	# intentionally because they want to put it somewhere else, they
-	# should select manual configuration in debconf.
-	if [ "$1" = configure ] && [ ! -e "${SLAPD_CONF}" ]; then
-		return 0
-	fi
-	return 1
-}
-
-# }}}
-is_empty_dir() {							# {{{
+is_empty_dir() {
 # Check if a path refers to a directory that is "empty" from the POV of slapd
 # (i.e., contains no files except for an optional DB_CONFIG).
 # Usage: if is_empty_dir "$dir"; then ... fi
 
 	output=`find -H "$1" -mindepth 1 -maxdepth 1 -type f \! -name DB_CONFIG 2>/dev/null`
 	if [ -n "$output" ]; then
-    		return 1
+		return 1
 	else
 		return 0
-  	fi
+	fi
 }
-
-# }}}
 
 # ===== Global variables ================================================ {{{
 #
 # At some points we need to know which version we are upgrading from if
-# any. More precisely we only care about the configuration and data we 
+# any. More precisely we only care about the configuration and data we
 # might have laying around. Some parts also want to know which mode the
 # script is running in.
 
 MODE="$1"		# install, upgrade, etc. - see debian-policy
 OLD_VERSION="$2"
+SLAPD_USER=openldap
+SLAPD_GROUP=openldap
+BASEDN="dc=`echo ${LDAP_ROOT} | sed 's/^\.//; s/\.$//; s/\./,dc=/g'`"
+DC="`echo ${LDAP_ROOT} | sed 's/^\.//; s/\..*$//'`"
+
+LDAP_ENCRYPTED_ADMIN_PASSWORD="$(echo -n $LDAP_ADMIN_PWD | slappasswd -o module-load=/usr/lib/ldap/pw-sha2.so -h {SHA512} -n -T /dev/stdin)"
 
 # Source the init script configuration
 # See example file debian/slapd.default for variables defined here
@@ -675,20 +189,17 @@ if [ -z "$SLAPD_CONF" ]; then
 	fi
 fi
 
-# }}}
-
 # ----- Handling diagnostic output ------------------------------------ {{{
 #
-# Often you want to run a program while you are showing progress 
-# information to the user. If the program you are running outputs some 
-# diagnostics it will mess up your screen. 
+# Often you want to run a program while you are showing progress
+# information to the user. If the program you are running outputs some
+# diagnostics it will mess up your screen.
 #
 # This is what the following functions are designed for. When running the
-# program, use capture_diagnostics to store what the program outputs to 
+# program, use capture_diagnostics to store what the program outputs to
 # stderr and use release_diagnostics to write out the captured output.
 
-
-capture_diagnostics() {							# {{{
+capture_diagnostics() {
 # Run the command passed and capture the diagnostic output in a temporary
 # file. You can dump that file using release_diagnostics.
 
@@ -698,13 +209,12 @@ capture_diagnostics() {							# {{{
 	exec 7<>"$tmpfile"
 	rm "$tmpfile"
 
-	# Run the program and capture stderr. If the program fails the 
+	# Run the program and capture stderr. If the program fails the
 	# function fails with the same status.
 	"$@" 2>&7 || return $?
 }
 
-# }}}
-release_diagnostics() {							# {{{
+release_diagnostics() {
 # Dump the diagnostic output captured via capture_diagnostics, optionally
 # prefixing each line.
 # Usage: release_diagnostics "prefix"
@@ -712,53 +222,345 @@ release_diagnostics() {							# {{{
 	{ exec < /dev/stdin ; sed -e "s/^/$1/" ; } <&7
 }
 
-# }}}
+# vim: set sw=8 foldmethod=marker:
 
-
-# }}}
-
-# vim: set sw=8 foldmethod=marker: 
-
-
-
-# If we are upgrading from an old version then stop slapd and attempt to
-# slapcat out the data so we can use it in postinst to do the upgrade.
-# If slapd was removed and is being reinstalled, slapcat is not
-# available at this time, so the data should have been dumped before the
-# old slapd was removed.
-
-# dh_installinit currently does not stop the service in preinst (#989155)
-if [ "$MODE" = upgrade ] && [ -x /etc/init.d/slapd ]; then
-	invoke-rc.d slapd stop || exit 1
-fi
-
-# Dump the config database before upgrading to 2.5.
-# If the upgrade fails due to needing manual config changes, the LDIF
-# export is the preferred format for making those changes.
-if [ "$MODE" = upgrade ] && previous_version_older '2.5.5+dfsg-1~'; then
-	dump_config
-fi
-
-if [ "$MODE" = upgrade ]; then
-	dump_databases
-fi
-
-# Automatically added by dh_installdeb/13.14.1ubuntu5
-dpkg-maintscript-helper rm_conffile /etc/ldap/schema/ppolicy.schema 2.5.4\+dfsg-1\~ -- "$@"
-dpkg-maintscript-helper rm_conffile /etc/ldap/schema/ppolicy.ldif 2.5.4\+dfsg-1\~ -- "$@"
-# End automatically added section
 # Automatically added by dh_installinit/13.14.1ubuntu5
 if [ "$1" = "install" ] && [ -n "$2" ] && [ -e "/etc/init.d/slapd" ] ; then
 	chmod +x "/etc/init.d/slapd" >/dev/null || true
 fi
 # End automatically added section
 # Automatically added by dh_installinit/13.14.1ubuntu5
-if [ -z "${DPKG_ROOT:-}" ] && [ "$1" = upgrade ] && [ -x "/etc/init.d/slapd" ] ; then
-	invoke-rc.d --skip-systemd-native slapd stop || ignore_init_failure
-fi
 # End automatically added section
 
+is_boolean_yes() {
+    local -r bool="${1:-}"
+    shopt -s nocasematch
+    if [[ "$bool" = 1 || "$bool" =~ ^(yes|true)$ ]]; then
+	    true
+    else
+	    false
+    fi
+}
 
-exit 0
+allow_ldapi_write() {
+	local tmpfile
+	tmpfile=`mktemp`
 
-# vim: set sw=8 foldmethod=marker: 
+	echo "dn: olcDatabase={1}mdb,cn=config
+changetype: modify
+replace: olcAccess
+olcAccess: to *
+  by dn.exact="gidNumber=0+uidNumber=0,cn=peercred,cn=external,cn=auth" manage
+  by * break
+" > $tmpfile
+	capture_diagnostics ldapmodify -Y EXTERNAL -H ldapi:// -f "$tmpfile" || failed=1
+	if [ "$failed" ]; then
+	    echo "failed." >&2
+	    echo >&2
+	    cat <<-EOF
+	Enabling write permisssion via ldapi failed with the following
+	error while running slapmodify:
+EOF
+	    release_diagnostics "    "
+	    exit 1
+	fi
+
+	rm "$tmpfile"
+}
+
+restrict_userPassword_attr() {
+	local tmpfile
+	tmpfile=`mktemp`
+	echo "dn: olcDatabase={1}mdb,cn=config
+changetype: modify
+replace: olcAccess
+olcAccess: {0}to attrs=userPassword
+  by self =w
+  by anonymous auth
+  by dn.base="gidNumber=0+uidNumber=0,cn=peercred,cn=external,cn=auth" manage
+  by * auth
+olcAccess: {1}to *
+  by self write
+  by dn.base="gidNumber=0+uidNumber=0,cn=peercred,cn=external,cn=auth" manage
+  by users read" > "$tmpfile"
+	capture_diagnostics ldapmodify -Y EXTERNAL -H ldapi:// -f "$tmpfile" || failed=1
+	if [ "$failed" ]; then
+		cat <<-EOF
+Restricting the field UserPassword failed with
+the following error while running slapadd:
+EOF
+		release_diagnostics "    "
+		exit 1
+	fi
+
+	rm "$tmpfile"
+}
+
+deny_anon() {
+	local tmpfile
+	tmpfile=`mktemp`
+	echo "dn: cn=config
+changetype: modify
+add: olcDisallows
+olcDisallows: bind_anon
+
+dn: cn=config
+changetype: modify
+add: olcRequires
+olcRequires: authc
+
+dn: olcDatabase={-1}frontend,cn=config
+changetype: modify
+add: olcRequires
+olcRequires: authc" > "$tmpfile"
+	capture_diagnostics ldapmodify -Y EXTERNAL -H ldapi:// -f "$tmpfile" || failed=1
+	if [ "$failed" ]; then
+		cat <<-EOF
+Disabling anonymous bind failed with
+the following error while running slapadd:
+EOF
+		release_diagnostics "    "
+		exit 1
+	fi
+
+	rm "$tmpfile"
+}
+ppolicy() {
+	local tmpfile
+	tmpfile=`mktemp`
+	echo "dn: cn=module,cn=config
+cn: module
+objectClass: olcModuleList
+olcModulePath: /usr/lib/ldap
+olcModuleLoad: ppolicy.so
+
+dn: olcOverlay={0}ppolicy,olcDatabase={1}mdb,cn=config
+objectClass: olcOverlayConfig
+objectClass: olcPPolicyConfig
+olcOverlay: {0}ppolicy
+olcPPolicyDefault: cn=Standard Policy,ou=Policies,${BASEDN}
+olcPPolicyHashCleartext: TRUE" > "$tmpfile"
+	capture_diagnostics ldapadd -Y EXTERNAL -H ldapi:// -f "$tmpfile" || failed=1
+	if [ "$failed" ]; then
+		cat <<-EOF
+Applying standard policy failed with
+the following error while running slapadd:
+EOF
+		release_diagnostics "    "
+		exit 1
+	fi
+	rm "$tmpfile"
+}
+
+ppolicy_attrs() {
+	local tmpfile
+	tmpfile=`mktemp`
+	echo "dn: ou=Policies,${BASEDN}
+objectClass: top
+objectClass: organizationalUnit
+ou: Policies
+
+dn: cn=Standard Policy,ou=Policies,${BASEDN}
+objectClass: top
+objectClass: device
+objectClass: pwdPolicy
+cn: Standard Policy
+pwdAttribute: userPassword
+pwdCheckQuality: 1
+pwdMinAge: 0
+pwdMaxAge: 1068
+pwdMinLength: 12
+pwdInHistory: 5
+pwdMaxFailure: 3
+pwdFailureCountInterval: 120
+pwdLockout: TRUE
+pwdLockoutDuration: 15
+pwdAllowUserChange: TRUE
+pwdExpireWarning: 10
+pwdGraceAuthNLimit: 3
+pwdMustChange: FALSE
+pwdSafeModify: FALSE" > "$tmpfile"
+	capture_diagnostics ldapadd -Y EXTERNAL -H ldapi:// -f "$tmpfile" || failed=1
+	if [ "$failed" ]; then
+		cat <<-EOF
+Applying standard policy attributes failed with
+the following error while running slapadd:
+EOF
+		release_diagnostics "    "
+		exit 1
+	fi
+	rm "$tmpfile"
+}
+
+sha512_pwd_hash() {
+	local tmpfile
+	tmpfile=`mktemp`
+	echo "dn: olcDatabase={-1}frontend,cn=config
+changetype: modify
+replace: olcPasswordHash
+olcPasswordHash: {SHA512}" > "$tmpfile"
+	capture_diagnostics ldapmodify -Y EXTERNAL -H ldapi:// -f "$tmpfile" || failed=1
+	if [ "$failed" ]; then
+		cat <<-EOF
+Applying SHA2 password hash failed with
+the following error while running slapadd:
+EOF
+		release_diagnostics "    "
+		exit 1
+	fi
+	rm "$tmpfile"
+}
+
+ldap_tls() {
+    local tmpfile
+    tmpfile=`mktemp`
+    echo "dn: cn=config
+changetype: modify
+replace: olcTLSCACertificateFile
+olcTLSCACertificateFile: $LDAP_TLS_CA_FILE
+-
+replace: olcTLSCertificateFile
+olcTLSCertificateFile: $LDAP_TLS_CERT_FILE
+-
+replace: olcTLSCertificateKeyFile
+olcTLSCertificateKeyFile: $LDAP_TLS_KEY_FILE
+-
+replace: olcTLSVerifyClient
+olcTLSVerifyClient: $LDAP_TLS_VERIFY_CLIENTS" > "$tmpfile"
+    if [[ -f "$LDAP_TLS_DH_PARAMS_FILE" ]]; then
+	    echo "-
+replace: olcTLSDHParamFile
+olcTLSDHParamFile: $LDAP_TLS_DH_PARAMS_FILE" >> "$tmpfile"
+    fi
+    capture_diagnostics ldapmodify -Y EXTERNAL -H "ldapi:///" -f "$tmpfile" || failed=1
+    if [ "$failed" ]; then
+	cat <<-EOF
+Applying TLS configuration failed with
+the following error while running slapadd:
+EOF
+	release_diagnostics "    "
+	exit 1
+    fi
+
+    if is_boolean_yes "$LDAP_TLS_REQUIRE"; then
+	    echo "dn: cn=config
+changetype: modify
+replace: olcLocalSSF
+olcLocalSSF: 128
+-
+replace: olcSecurity
+olcSecurity: ssf=128" > "$tmpfile"
+	    capture_diagnostics ldapmodify -Y EXTERNAL -H "ldapi:///" -f "$tmpfile" || failed=1
+	    if [ "$failed" ]; then
+		cat <<-EOF
+TLS_REQUIRE failed with
+the following error while running slapadd:
+EOF
+		release_diagnostics "    "
+		exit 1
+	    fi
+	    rm "$tmpfile"
+    fi
+}
+
+ldap_create_user_group() {
+	tmpfile=`mktemp`
+	echo "dn: ou=${LDAP_USER_GROUP},${BASEDN}
+objectClass: organizationalUnit
+ou: ${LDAP_USER_GROUP}" > $tmpfile
+	capture_diagnostics ldapadd -Y EXTERNAL -H ldapi:// -f "$tmpfile" || failed=1
+	if [ "$failed" ]; then
+	    cat <<-EOF
+Creating user group failed with
+the following error while running slapadd:
+EOF
+	    release_diagnostics "    "
+	    exit 1
+	fi
+
+	if [ "$LDAP_BINDUSER" != "" ] && [ "$LDAP_BINDUSER_PWD" != "" ]; then
+		echo "dn: cn=${LDAP_BINDUSER},ou=${LDAP_USER_GROUP},${BASEDN}
+objectClass: top
+objectClass: account
+objectClass: posixAccount
+objectClass: shadowAccount
+cn: ${LDAP_BINDUSER}
+uid: ${LDAP_BINDUSER}
+uidNumber: 200
+gidNumber: 200
+homeDirectory: /home/${LDAP_BINDUSER}
+loginShell: /bin/false
+gecos: suser
+userPassword: ${LDAP_BINDUSER_PWD}
+shadowLastChange: -1
+shadowMax: -1
+shadowWarning: -1" > $tmpfile
+		capture_diagnostics ldapadd -Y EXTERNAL -H ldapi:// -f "$tmpfile" || failed=1
+		if [ "$failed" ]; then
+		    cat <<-EOF
+Creating binduser failed with
+the following error while running slapadd:
+EOF
+		    release_diagnostics "    "
+		    exit 1
+		fi
+	fi
+	rm $tmpfile
+}
+
+ldaps=""
+if [ ! -z "$LDAP_TLS_CA_FILE" ] && [ ! -z "$LDAP_TLS_CERT_FILE" ] && [ ! -z "$LDAP_TLS_KEY_FILE" ]; then
+	if [ ! -f "$LDAP_TLS_CA_FILE" ]; then
+		echo Cannot read certificate authority file: $LDAP_TLS_CA_FILE
+		exit 1
+	fi
+	if [ ! -f "$LDAP_TLS_CERT_FILE" ]; then
+		echo Cannot read certificate file: $LDAP_TLS_CERT_FILE
+		exit 1
+	fi
+	if [ ! -f "$LDAP_TLS_KEY_FILE" ]; then
+		echo Cannot read certificate key file: $LDAP_TLS_KEY_FILE
+		exit 1
+	fi
+	ldaps="ldaps://:${LDAP_TLS_PORT}/"
+fi
+if [ ! -e "/var/lib/ldap" ] || is_empty_dir /var/lib/ldap; then
+	create_new_configuration
+	/usr/sbin/slapd -d256 -u $SLAPD_USER -h "ldapi:///" -F /etc/ldap/slapd.d &
+	sleep 1
+
+	if is_boolean_yes "$LDAP_LDAPI_ALLOW_WRITE"; then
+		allow_ldapi_write
+	fi
+	if is_boolean_yes "$LDAP_RESTRICT_PWD_ATTR"; then
+		restrict_userPassword_attr
+	fi
+	if is_boolean_yes "$LDAP_DENY_ANON"; then
+		deny_anon
+	fi
+	if is_boolean_yes "$LDAP_PPOLICY"; then
+		ppolicy
+		ppolicy_attrs
+	fi
+	if is_boolean_yes "$LDAP_SHA512_PWD_HASH"; then
+		sha512_pwd_hash
+	fi
+	if [ "$LDAP_USER_GROUP" != "" ]; then
+		ldap_create_user_group
+	fi
+
+	# must be done at the end
+	if [ "$ldaps" != "" ]; then
+		ldap_tls
+	fi
+
+	echo restarting slapd
+	kill %1
+	wait
+fi
+
+update_permissions /var/lib/ldap
+update_permissions /var/run/slapd
+echo "$TZ" > /etc/timezone
+
+exec /usr/sbin/slapd -d256 -u $SLAPD_USER -h "ldapi:/// ldap://:${LDAP_PORT}/ $ldaps" -F /etc/ldap/slapd.d

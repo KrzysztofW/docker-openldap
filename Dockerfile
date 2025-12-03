@@ -4,7 +4,7 @@ RUN apt-get update && apt dist-upgrade -y && DEBIAN_FRONTEND=noninteractive apt-
 
 RUN echo "LANG=en_US.UTF-8" > /etc/default/locale
 
-RUN apt-get clean && rm -rf /var/cache/apt/archives/*.deb && rm -rf /var/lib/apt/lists/*; DEBIAN_FRONTEND=noninteractive apt-get remove -y --allow-remove-essential bash
+RUN apt-get clean && rm -rf /var/cache/apt/archives/*.deb && rm -rf /var/lib/apt/lists/*
 
 RUN echo "Europe/Paris" > /etc/timezone
 ENV TZ=Europe/Paris
